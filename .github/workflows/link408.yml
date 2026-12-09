@@ -1,0 +1,49 @@
+name: Build and test 408 Link
+on:
+  push:
+    branches: ["feat/408-v4-r17", "main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: link408-linux
+          - os: windows-latest
+            artifact: link408-windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -r requirements-onnx.txt pytest pytest-asyncio onnx
+      - run: python -m compileall -q agents core model_protocols scripts service utils
+      - run: python -m pytest -q tests/test_v4_onnx_compatibility.py tests/test_v4_live_inference.py tests/test_gkg5_content.py
+        env:
+          OMP_NUM_THREADS: '2'
+      - run: python scripts/link408.py --help
+      - run: git archive --format=zip --prefix=Galatea-Link-408/ --output=link408.zip HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: link408.zip
+
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t galatea-link:408 .
+      - run: docker run --rm --entrypoint python galatea-link:408 scripts/link408.py --help
+      - run: docker save galatea-link:408 | gzip > link408-server-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link408-server-image
+          path: link408-server-image.tar.gz
