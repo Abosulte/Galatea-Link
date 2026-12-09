@@ -93,8 +93,11 @@ class DeckProfile:
 
     # 复用 Core V4 的 __post_init__ 协议逻辑
     def __post_init__(self) -> None:
-        object.__setattr__(self, "main", _normalize_codes(self.main, "main deck"))
-        object.__setattr__(self, "extra", _normalize_codes(self.extra, "extra deck"))
+        from .card_reader import card_db
+
+        for name in ('main', 'extra'):
+            codes = _normalize_codes(getattr(self, name), f"{name} deck")
+            object.__setattr__(self, name, tuple(card_db.get_base_code(code) for code in codes))
 
     # 返回只由主卡组和额外卡组构成的去重身份
     @property

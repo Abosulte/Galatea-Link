@@ -2,10 +2,26 @@
   "source": "Galatea-Core",
   "commit": "1b0fa025994b6eabb8c58dc1ed2090bfbea28d04",
   "model_protocol_version": 4,
-  "schema_revision": 15,
+  "schema_revision": 17,
   "link_online_input_policy": "player_view_compatible_v1",
   "link_online_history_policy": "masked_unavailable",
   "maintenance_sources": [
+    {
+      "commit": "a501886430caaf56eab4a2008b16b151104483a4",
+      "purpose": "408 Core V4 修订 17",
+      "source_sha256_utf8": {
+        "core_message_protocol.py": "d9082679dc7abbb11e226effc4a4c562c6c83a75789411729e6558b5e503823c",
+        "data_types.py": "b7e3eb30ff259ad2c9b4ffb5c92316f1401b52daa2e1c3aa4f73b9162a49b07b",
+        "deck_encoder.py": "90ba694f203248f4e3e5b6e8dc8dbb105e0124834d209ed4ba261928e8db2390",
+        "deck_protocol.py": "4cb889cf5189da670a6e28ca56a7d6d84e0c6cd8e0c8811f0ce109cdb93c4c0b",
+        "event_history.py": "640134dbe32539d6d41d5de1f4d6d5c93d58dc2a8f618dcdc04e876b8b25a489",
+        "feature_encoder.py": "1bb22c272d5c8001e14c4be9cc1e2af78762a2f34d967d571433d419755a4753",
+        "galatea_net.py": "36de70d65b2101faed67575b7fe4f5b032cfe81bca26a804e698c4a5af0c753b",
+        "protocol_schema.py": "75ca158067eef96805f4f99b6255cce4de9cde82d05df68ab57703634b80f72b",
+        "public_context_encoder.py": "2c0a88ebb6c260e1700c4dd34b7399d99486b85e85753f0d7db0bfb553ae440f",
+        "public_observation.py": "7d54d81a54fdded4a70fd6cd47cff29da92b6ef907399c223144bca6c81db12e"
+      }
+    },
     {
       "commit": "23d6fd0c1d57f38ab6736e7002acf9637f8d0fbf",
       "purpose": "修订十五当前询问和逐链上下文，原参数完整保留，旧修订十四静态图使用独立输入签名",

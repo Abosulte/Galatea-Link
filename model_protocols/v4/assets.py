@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib
 import json
 
 from . import REQUIRED_ASSET_FILENAMES
@@ -81,6 +80,9 @@ class V4Assets:
         if self._reader is None:
             from utils.card_reader import CardReader
             candidate = self.root / "cards.cdb"
+            from app_config import LINK_DATA_ROOT
+            if not candidate.is_file():
+                candidate = LINK_DATA_ROOT / "cards.cdb"
             self._reader = CardReader(candidate if candidate.is_file() else None, read_only=True)
         return self._reader
 
@@ -124,7 +126,7 @@ def inspect_protocol_identity(metadata):
     for key in ("model_protocol_version", "protocol_schema_revision", "card_vocab_size", "card_vocab_card_count", "semantic_lookup_format_version", "semantic_lookup_card_count"):
         if type(metadata[key]) is not int or metadata[key] < 0:
             raise ValueError(f"V4 协议字段类型无效: {key}")
-    if metadata["model_protocol_version"] != MODEL_PROTOCOL_VERSION or metadata["protocol_schema_revision"] not in (14, PROTOCOL_SCHEMA_REVISION):
+    if metadata["model_protocol_version"] != MODEL_PROTOCOL_VERSION or metadata["protocol_schema_revision"] not in (14, 15, 16, PROTOCOL_SCHEMA_REVISION):
         raise ValueError("V4 观测结构修订不受支持")
     if metadata["semantic_lookup_format_version"] != 1 or metadata["card_vocab_card_count"] != metadata["semantic_lookup_card_count"]:
         raise ValueError("V4 语义与词表协议不一致")
@@ -136,11 +138,15 @@ def inspect_protocol_identity(metadata):
             raise ValueError(f"V4 摘要无效: {key}")
     # 结构身份只依赖固定字段与词表容量，不依赖词表内容或语义大表
     from types import SimpleNamespace
-    from .protocol_schema import _schema_descriptor, _revision_14_schema_hash
-    descriptor = _schema_descriptor(SimpleNamespace(capacity=metadata["card_vocab_size"]))
-    expected = hashlib.sha256(json.dumps(descriptor, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if metadata["protocol_schema_revision"] == 14:
-        expected = _revision_14_schema_hash(SimpleNamespace(capacity=metadata["card_vocab_size"]))
+    from .protocol_schema import (
+        _schema_descriptor, _revision_14_schema_hash, _revision_15_descriptor,
+        _revision_16_descriptor, _protocol_descriptor_hash,
+    )
+    vocabulary = SimpleNamespace(capacity=metadata["card_vocab_size"])
+    revision = metadata["protocol_schema_revision"]
+    descriptors = {15: _revision_15_descriptor, 16: _revision_16_descriptor, 17: _schema_descriptor}
+    expected = (_revision_14_schema_hash(vocabulary) if revision == 14
+                else _protocol_descriptor_hash(descriptors[revision](vocabulary)))
     if metadata["protocol_schema_hash"] != expected:
         raise ValueError("V4 protocol_schema_hash 与固定字段合同不一致")
     return {key: metadata[key] for key in PROTOCOL_IDENTITY_KEYS}

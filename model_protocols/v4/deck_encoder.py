@@ -211,3 +211,77 @@ class DeckEncoder(nn.Module):
             0.0,
         )
         return deck_style, latent_outputs, per_card_features
+
+
+class DeckCardFeatures:
+    """策略及其开局构筑标签共用的静态卡片特征"""
+
+    # 汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力
+    def summarize_deck_code_semantics(self, card_ids):
+        """汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力"""
+        safe_card_ids = card_ids.long().clamp(
+            0,
+            self.semantic_code_index_table.shape[0] - 1,
+        )
+        code_indices = self.semantic_code_index_table[safe_card_ids].long()
+        effect_mask = self.semantic_effect_mask_table[safe_card_ids]
+        flat_indices = code_indices.reshape(-1, code_indices.shape[-1])
+        flat_weights = effect_mask.reshape(
+            -1,
+            effect_mask.shape[-1],
+        ).to(self.code_dict.dtype)
+        code_summary = F.embedding_bag(
+            flat_indices,
+            self.code_dict,
+            mode='sum',
+            per_sample_weights=flat_weights,
+        )
+        code_summary = code_summary / flat_weights.sum(
+            dim=-1,
+            keepdim=True,
+        ).clamp(min=1.0)
+        semantic_summary = self.sem_fusion_proj(
+            self.code_vec_proj(code_summary)
+        ).reshape(*card_ids.shape, self.d_model)
+        return semantic_summary.masked_fill(
+            ~effect_mask.any(dim=-1).unsqueeze(-1),
+            0.0,
+        )
+
+    # 合成开局构筑及局内画像共用的逐卡静态特征
+    def deck_card_features(self, card_idx, race, attribute, setcodes):
+        """合成开局构筑及局内画像共用的逐卡静态特征"""
+        return (
+            self.card_embed(card_idx)
+            + self.race_embed(race)
+            + self.attr_embed(attribute)
+            + self.setcode_embed(setcodes).sum(dim=-2)
+            + self.summarize_deck_code_semantics(card_idx)
+        )
+
+
+class OpponentStylePredictor(nn.Module):
+    """从决策席已有的场面表示预测对手开局风格向量"""
+
+    # 复用 Core V4 的 __init__ 协议逻辑
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        hidden = min(width, 128)
+        # 固定独立的 CPU 初始化，接续旧检查点时不改变策略和采样器的随机序列
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            self.layers = nn.Sequential(
+                nn.Linear(width, hidden, device='cpu', dtype=torch.float32),
+                nn.SiLU(),
+                nn.Linear(hidden, width, device='cpu', dtype=torch.float32),
+            )
+
+    # 从行动方已编码的可见状态预测当前模型的 FP32 开局风格
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def forward(self, state_repr: torch.Tensor) -> torch.Tensor:
+        """从行动方已编码的可见状态预测当前模型的 FP32 开局风格"""
+        return self.layers(state_repr.detach().float())
+
+
+# 用当前模型按开局完整牌表生成监督目标，仅在这次调用内去重

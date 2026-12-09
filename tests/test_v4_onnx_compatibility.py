@@ -15,7 +15,7 @@ from tests.v4_fixtures import write_v4_assets, v4_snapshot
 
 
 # 构造具有完整 V4 输入签名且冻结旧语义数值的轻量 ONNX 图
-def frozen_graph(root, assets, *, schema_revision=15):
+def frozen_graph(root, assets, *, schema_revision=17):
     onnx = pytest.importorskip("onnx")
     arrays = GalateaEncoder(assets, schema_revision=schema_revision).encode(v4_snapshot(), 0)
     helper = onnx.helper
@@ -34,6 +34,11 @@ def frozen_graph(root, assets, *, schema_revision=15):
     if schema_revision == 14:
         from model_protocols.v4.protocol_schema import _revision_14_schema_hash
         metadata.update(protocol_schema_revision=14, protocol_schema_hash=_revision_14_schema_hash(assets.vocabulary))
+    elif schema_revision in (15, 16):
+        from model_protocols.v4.protocol_schema import _protocol_descriptor_hash, _revision_15_descriptor, _revision_16_descriptor
+        describe = _revision_15_descriptor if schema_revision == 15 else _revision_16_descriptor
+        metadata.update(protocol_schema_revision=schema_revision,
+                        protocol_schema_hash=_protocol_descriptor_hash(describe(assets.vocabulary)))
     helper.set_model_props(graph, {f"galatea.{key}": str(value) for key, value in metadata.items()})
     path = root / "galatea_iter_1.onnx"
     onnx.save(graph, path)

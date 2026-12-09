@@ -1,6 +1,8 @@
 # V4 在线兼容回归，覆盖真实后端决策历史掩蔽隐私边界及本机 TCP 操作闭环
 
 import asyncio
+import os
+from pathlib import Path
 from copy import deepcopy
 import struct
 from types import SimpleNamespace
@@ -162,12 +164,22 @@ def test_empty_field_still_uses_v4_model(tmp_path):
 
 # 本机 TCP 模拟开局连锁及连续三阶段提示，确认实际 V4 推理产出协议响应而不调用规则回退
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend,player", [("pytorch", 0), ("onnxruntime", 1), ("onnx_revision14", 0)])
+@pytest.mark.parametrize("backend,player", [("pytorch", 0), ("onnxruntime", 1), ("onnx_revision14", 0), ("408_onnx", 0)])
 @pytest.mark.parametrize("opening", ["yes_no", "chain"])
 async def test_v4_tcp_duel_loop_uses_model_across_prompt_stages(tmp_path, monkeypatch, backend, player, opening):
-    assets = write_v4_assets(tmp_path / "assets")
-    path, _ = write_v4_checkpoint(tmp_path, assets) if backend == "pytorch" else frozen_graph(tmp_path, assets,
-        schema_revision=14 if backend == "onnx_revision14" else 15)
+    if backend == "408_onnx":
+        root = os.environ.get("GALATEA_408_TEST_DATA")
+        if not root:
+            pytest.skip("set GALATEA_408_TEST_DATA to a prepared local profile")
+        import yaml
+        root = Path(root)
+        config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+        assets = SimpleNamespace(root=root / config["model"]["assets_path"])
+        path = root / config["model"]["weights_path"]
+    else:
+        assets = write_v4_assets(tmp_path / "assets")
+        path, _ = write_v4_checkpoint(tmp_path, assets) if backend == "pytorch" else frozen_graph(tmp_path, assets,
+            schema_revision=14 if backend == "onnx_revision14" else 17)
     (tmp_path / "decks").mkdir()
     (tmp_path / "decks/test.ydk").write_text("#main\n14558127\n89631139\n#extra\n89631139\n!side\n", encoding="utf-8")
     monkeypatch.setattr("galatea_link.LINK_DATA_ROOT", tmp_path)
@@ -257,7 +269,7 @@ async def test_v4_tcp_duel_loop_uses_model_across_prompt_stages(tmp_path, monkey
     server = await asyncio.start_server(serve, "127.0.0.1", 0)
     link = GalateaLink("127.0.0.1", server.sockets[0].getsockname()[1], "", "test",
         weights_path=str(path), model_assets_path=str(assets.root), model_protocol="v4",
-        decision_config=DecisionConfig(mode="core_only", core_time_budget=15.0))
+        decision_config=DecisionConfig(mode="core_only", core_time_budget=15.0), model_onnx_intra_op_threads=2)
     rule = AsyncMock(side_effect=AssertionError("V4 测试不应使用规则回退"))
     link._compute_rule_decision = rule
     events = []

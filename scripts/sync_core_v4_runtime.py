@@ -11,9 +11,9 @@ import subprocess
 import difflib
 from pathlib import Path
 
-REVIEWED_OBSERVATION_COMMIT = "23d6fd0c1d57f38ab6736e7002acf9637f8d0fbf"
+REVIEWED_OBSERVATION_COMMIT = "a501886430caaf56eab4a2008b16b151104483a4"
 REVIEWED_OBSERVATION_MODULES = {"core_message_protocol.py", "data_types.py", "public_observation.py",
-    "feature_encoder.py", "public_context_encoder.py", "galatea_net.py"}
+    "feature_encoder.py", "public_context_encoder.py", "galatea_net.py", "deck_encoder.py", "deck_protocol.py", "event_history.py", "protocol_schema.py"}
 
 
 # 读取完整源码及抽象语法树且不导入或执行 Core 模块
@@ -104,9 +104,19 @@ def build_snapshot(root):
             if isinstance(node, ast.If) and "__name__" in ast.unparse(node.test):
                 source = "\n".join(source.splitlines()[:node.lineno - 1]) + "\n"
         source = relative_imports(source, modules)
+        source = source.replace("from selection_protocol import PRIVATE_CARD_SELECTION_MSGS", "from .selection_contract import PRIVATE_CARD_SELECTION_MSGS")
         if name == "protocol_schema":
             source = source.replace("from .auxiliary_heads import", "from .schema_constants import").replace("from .goal_planner import", "from .schema_constants import").replace("from .deck_encoder import", "from .schema_constants import")
-        outputs[f"{name}.py"] = annotate(source, f"V4 {name} 推理协议快照")
+        if name == "deck_encoder":
+            source = source.split("def encode_current_opening_styles(", 1)[0]
+            source = "\n".join(line for line in source.rstrip().splitlines()[:-2]) + "\n"
+        rendered = annotate(source, f"V4 {name} 推理协议快照")
+        if name == "protocol_schema":
+            # The Link loader validates installed assets through its own read-only registry.
+            marker = "# 校验已有协议字段后，为新网络配置补全当前协议身份"
+            local = Path(__file__).resolve().parents[1] / "model_protocols/v4/protocol_schema.py"
+            rendered = rendered.split(marker, 1)[0] + marker + local.read_text(encoding="utf-8").split(marker, 1)[1]
+        outputs[f"{name}.py"] = rendered
 
     source, tree = read_source(root, "auxiliary_targets.py")
     origins["auxiliary_targets.py"] = hashlib.sha256(source.encode()).hexdigest()
@@ -149,10 +159,14 @@ def build_snapshot(root):
     rendered = rendered.replace("np.from_numpy(", "np.asarray(").replace("np.tensor(", "np.asarray(")
     rendered = relative_imports(rendered, modules)
     rendered = rendered.split("if __name__ == '__main__':")[0]
-    rendered = rendered.replace("GalateaEncoder", "CoreV4NumpyEncoder")
+    rendered = rendered.replace("GalateaEncoder", "CoreV4NumpyEncoder").replace("from selection_protocol import PRIVATE_CARD_SELECTION_MSGS", "from .selection_contract import PRIVATE_CARD_SELECTION_MSGS")
     # 冻结修订十四图不构造其签名以外的可选上下文，也不受新分支容量限制
     rendered = rendered.replace("def encode(self, snapshot: GameSnapshot, player_id: int) -> dict:",
         "def encode(self, snapshot: GameSnapshot, player_id: int, *, current_context=True) -> dict:")
+    rendered = rendered.replace("def encode_state(self, snapshot: GameSnapshot, player_id: int) -> dict:",
+        "def encode_state(self, snapshot: GameSnapshot, player_id: int, *, current_context=True) -> dict:")
+    rendered = rendered.replace("state = self.encode_state(snapshot, player_id)",
+        "state = self.encode_state(snapshot, player_id, current_context=current_context)")
     rendered = rendered.replace("        base_dict.update(self._encode_current_context(snapshot, player_id))",
         "        if current_context:\n            base_dict.update(self._encode_current_context(snapshot, player_id))")
     outputs["feature_encoder.py"] = annotate(rendered, "V4 字段构造快照的纯 NumPy 数值等价版本")
@@ -173,11 +187,11 @@ def main():
     outputs, origins = build_snapshot(args.core_root.resolve())
     target_root = Path(__file__).resolve().parents[1] / "model_protocols" / "v4"
     manifest = json.loads((target_root / "source_manifest.json").read_text(encoding="utf-8"))
-    manifest["schema_revision"] = 15
+    manifest["schema_revision"] = 17
     sources = manifest.setdefault("maintenance_sources", [])
     entry = next((item for item in sources if item.get("commit") == commit), None)
     if entry is None:
-        entry = {"commit": commit, "purpose": "复用已审核的修订十五观测与网络计算，Link 兼容和资产层独立保留"}
+        entry = {"commit": commit, "purpose": "复用 408 Core 修订十七观测与网络计算，Link 兼容和资产层独立保留"}
         sources.insert(0, entry)
     entry.setdefault("source_sha256_utf8", {}).update({name: origins[name] for name in REVIEWED_OBSERVATION_MODULES | {"protocol_schema.py"}})
     outputs["source_manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"

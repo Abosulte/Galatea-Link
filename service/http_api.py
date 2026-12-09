@@ -203,7 +203,7 @@ async def handle_capabilities(request: web.Request) -> web.Response:
                 "online_inference": True, "online_inference_mode": "player_view_compatible_v1",
                 "history_policy": "masked_unavailable", "native_observation_complete": False,
                 "spectator_evaluation": True, "observation_diagnostics": True,
-                "schema_revisions": [14, 15], "current_context_revision": 15}},
+                "schema_revisions": [14, 15, 16, 17], "current_context_revision": 15}},
             "game_protocol_profile": "ygopro",
             "game_protocol_family": "ygopro",
             "online_observation": {"scope": "player_view", "field_reload": True,

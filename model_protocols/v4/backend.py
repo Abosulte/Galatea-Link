@@ -134,11 +134,11 @@ def observation_compatibility_metadata(inspected, *, frozen_onnx):
     from .protocol_schema import PROTOCOL_SCHEMA_REVISION
     source = inspected["protocol_schema_revision"]
     runtime = source if frozen_onnx else PROTOCOL_SCHEMA_REVISION
-    legacy_graph = frozen_onnx and source < PROTOCOL_SCHEMA_REVISION
+    legacy_graph = frozen_onnx and source == 14
     migrated = runtime != source
     message = ("旧 ONNX 继续使用修订 14 的 108 项输入，缺少当前询问与逐链观测；需要对应 PTH 重导出才能补入" if legacy_graph else
-        "旧 PTH 权重完整保留，运行时升级为修订 15 的 116 项输入，新增观测可能改变预测，原文件未改写" if migrated else
-        "使用修订 15 的当前询问与逐链观测")
+        "旧 PTH 权重完整保留，运行时升级为当前修订的 116 项输入，新增观测可能改变预测，原文件未改写" if migrated else
+        f"使用修订 {runtime} 的在线兼容观测")
     return {"runtime_protocol_schema_revision": runtime,
         "observation_compatibility": {"source_revision": source, "runtime_revision": runtime,
             "input_count": 116 if runtime >= 15 else 108,

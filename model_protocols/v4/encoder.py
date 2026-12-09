@@ -9,8 +9,8 @@ from .runtime_context import use_assets
 
 class GalateaEncoder:
     # 为单个模型绑定独立词表语义和静态卡组缓存
-    def __init__(self, assets, *, frozen_card_count=None, schema_revision=15):
-        if schema_revision not in (14, 15):
+    def __init__(self, assets, *, frozen_card_count=None, schema_revision=17):
+        if schema_revision not in (14, 15, 16, 17):
             raise ValueError("V4 编码器不支持该观测修订")
         self.assets = assets
         self.schema_revision = schema_revision

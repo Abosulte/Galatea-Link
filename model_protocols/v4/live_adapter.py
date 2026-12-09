@@ -1,5 +1,6 @@
 # V4 在线兼容输入，使用玩家可见状态并屏蔽无法可靠取得的原生转移历史
 
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -80,6 +81,10 @@ def prepare_online_input(source, player, *, state_evaluation=False):
     # 两类近期公开记录继续沿用已收到的事实，无法对齐的转移历史全部掩蔽
     target.transition_history = []
     target.known_hand_codes = deepcopy(getattr(source, "known_hand_codes", {0: [], 1: []}))
+    target.opponent_hand_memory = tuple(
+        tuple(sorted(Counter(target.known_hand_codes.get(seat, ())).items()))
+        for seat in (0, 1)
+    )
     delattr(target, "_link_v4_projection")
     target._link_v4_online_input = {"mode": report['mode'], "history_policy": HISTORY_POLICY}
     report["ready"] = True

@@ -77,7 +77,7 @@ def test_revision14_pth_migrates_in_memory_and_preserves_weights(tmp_path):
     assert inspect_model_checkpoint(path)['protocol_schema_revision'] == 14
     backend = load_model_backend(path, asset_path=assets.root)
     assert backend.metadata['protocol_schema_revision'] == 14
-    assert backend.metadata['runtime_protocol_schema_revision'] == 15
+    assert backend.metadata['runtime_protocol_schema_revision'] == 17
     assert backend.metadata['observation_compatibility']['status'] == 'weights_preserved_extension'
     assert set(backend.net.state_dict()) == set(checkpoint['model_state_dict'])
     for key, value in checkpoint['model_state_dict'].items():

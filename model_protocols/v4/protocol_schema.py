@@ -72,8 +72,36 @@ from .semantic_lookup import (
 )
 
 
+class SemanticLookupMismatchError(ValueError):
+    """区分语义内容身份变化，避免将其与协议结构或模型文件损坏混淆"""
+
+
+class ObservationProtocolMismatchError(ValueError):
+    """区分可迁移权重的旧观测合同与不能直接复用的静态计算图"""
+
+
 MODEL_PROTOCOL_VERSION = 4
-PROTOCOL_SCHEMA_REVISION = 15
+PROTOCOL_SCHEMA_REVISION = 17
+CANDIDATE_CONTEXT_VERSION = 1
+OPPONENT_FILM_VERSION = 1
+
+
+# 读取策略头架构，未标记的 V4 检查点使用原独立候选评分
+def candidate_context_version(config):
+    """读取策略头架构，未标记的 V4 检查点使用原独立候选评分"""
+    version = config.get("candidate_context_version", 0)
+    if type(version) is not int or version not in (0, CANDIDATE_CONTEXT_VERSION):
+        raise ValueError(f"unsupported candidate_context_version: {version!r}")
+    return version
+
+
+# 读取策略的对手风格调制版本，旧模型按原策略推理
+def opponent_film_version(config):
+    """读取策略的对手风格调制版本，旧模型按原策略推理"""
+    version = config.get("opponent_film_version", 0)
+    if type(version) is not int or version not in (0, OPPONENT_FILM_VERSION):
+        raise ValueError(f"unsupported opponent_film_version: {version!r}")
+    return version
 
 
 # 生成当前 V4 开发阶段实际启用的模型协议描述
@@ -448,16 +476,36 @@ def _schema_descriptor(card_vocabulary):
     }
 
 
-# 统一计算当前或已知旧版的结构摘要，不涉及模型文件改写
+# 以统一规范计算结构身份，不混入运行路径或训练轮次
 def _protocol_descriptor_hash(descriptor):
+    """以统一规范计算结构身份，不混入运行路径或训练轮次"""
     encoded = json.dumps(descriptor, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-# 精确恢复修订十四的字段合同，保留冻结旧图的可用路径
-def _revision_14_schema_hash(card_vocabulary):
+# 重建尚未按接收方投影选卡询问的观测描述
+def _revision_16_descriptor(card_vocabulary):
+    """重建尚未按接收方投影选卡询问的观测描述"""
     descriptor = _schema_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 16
+    descriptor['public_observation'].pop('selection_candidates')
+    return descriptor
+
+
+# 重建无独立手牌记忆事实的旧观测描述
+def _revision_15_descriptor(card_vocabulary):
+    """重建无独立手牌记忆事实的旧观测描述"""
+    descriptor = _revision_16_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 15
+    descriptor['public_observation'].pop('opponent_hand_memory')
+    return descriptor
+
+
+# 仅重建已知的108输入合同，其他结构差异仍会使旧哈希校验失败
+def _revision_14_schema_hash(card_vocabulary):
+    """仅重建已知的108输入合同，其他结构差异仍会使旧哈希校验失败"""
+    descriptor = _revision_15_descriptor(card_vocabulary)
     descriptor["schema_revision"] = 14
     public = dict(descriptor["public_observation"])
     public.pop("current_context", None)
@@ -468,22 +516,34 @@ def _revision_14_schema_hash(card_vocabulary):
     return _protocol_descriptor_hash(descriptor)
 
 
-# 只识别已经核对过的旧观测扩展，未知结构仍由模型加载器区分
+# 仅允许已知旧合同接续，保留来源身份而不改写文件
 def observation_protocol_update(container, *, card_vocabulary=None):
+    """仅允许已知旧合同接续，保留来源身份而不改写文件"""
     vocabulary = card_vocabulary or get_default_card_vocabulary()
-    if (container.get("model_protocol_version") != MODEL_PROTOCOL_VERSION
-            or container.get("protocol_schema_revision") != 14
-            or container.get("protocol_schema_hash") != _revision_14_schema_hash(vocabulary)):
+    source = container.get('protocol_schema_revision')
+    if (container.get('model_protocol_version') != MODEL_PROTOCOL_VERSION
+            or type(source) is not int or source not in (14, 15, 16)):
         return None
-    return {"source_protocol_schema_revision": 14,
+    if source == 14:
+        previous = _revision_14_schema_hash(vocabulary)
+    else:
+        describe = _revision_15_descriptor if source == 15 else _revision_16_descriptor
+        previous = _protocol_descriptor_hash(describe(vocabulary))
+    if container.get('protocol_schema_hash') != previous:
+        return None
+    return {
+        "source_protocol_schema_revision": source,
         "source_protocol_schema_hash": container["protocol_schema_hash"],
         "runtime_protocol_schema_revision": PROTOCOL_SCHEMA_REVISION,
         "runtime_protocol_schema_hash": _protocol_descriptor_hash(_schema_descriptor(vocabulary)),
-        "status": "current_context_input_extension", "weights_preserved": True,
-        "message": "保留全部已有权重并补充当前询问与连锁观测，原文件保持不变"}
+        "status": {14: "current_context_input_extension", 15: "position_free_public_hand_memory",
+                   16: "receiver_visible_selection_candidates"}[source],
+        "weights_preserved": True,
+        "message": "已有权重可接续使用，新的选卡观测按接收方生成，旧ONNX需从对应PTH重导出",
+    }
 
 
-# 返回当前运行时的词表语义和观测结构身份
+# 返回检查点、ONNX 和部署包共用的 V4 协议身份
 def get_current_protocol_metadata(card_vocabulary=None, *, semantic_root="."):
     """返回检查点、ONNX 和部署包共用的 V4 协议身份"""
     vocabulary = card_vocabulary or get_default_card_vocabulary()
@@ -492,16 +552,10 @@ def get_current_protocol_metadata(card_vocabulary=None, *, semantic_root="."):
         card_vocabulary=vocabulary,
     )
     descriptor = _schema_descriptor(vocabulary)
-    encoded = json.dumps(
-        descriptor,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
     return {
         "model_protocol_version": MODEL_PROTOCOL_VERSION,
         "protocol_schema_revision": PROTOCOL_SCHEMA_REVISION,
-        "protocol_schema_hash": hashlib.sha256(encoded).hexdigest(),
+        "protocol_schema_hash": _protocol_descriptor_hash(descriptor),
         "card_vocab_hash": vocabulary.vocabulary_hash,
         "card_vocab_size": vocabulary.capacity,
         "card_vocab_card_count": vocabulary.card_count,
@@ -526,6 +580,8 @@ def apply_current_protocol_metadata(
         semantic_root=semantic_root,
     )
     normalized = dict(config)
+    candidate_context_version(normalized)
+    opponent_film_version(normalized)
     present_keys = [key for key in metadata if key in normalized]
     if present_keys and len(present_keys) != len(metadata):
         raise ValueError("network config contains incomplete protocol metadata")

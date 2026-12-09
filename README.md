@@ -1,5 +1,7 @@
 <div align="center">
 
+**408 分支** · [Linux、Windows 和服务器配置](docs/408-setup.md)
+
 <img src="docs/logo.png" alt="Galatea Link Logo" width="50%">
 
 # Galatea Link

@@ -31,8 +31,10 @@ from .data_types import (
 from .protocol_schema import (
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
+    candidate_context_version,
+    opponent_film_version,
 )
-from .deck_encoder import DeckEncoder
+from .deck_encoder import DeckCardFeatures, DeckEncoder, OpponentStylePredictor
 from .event_encoder import EventHistoryEncoder
 from .public_context_encoder import PublicContextEncoder
 from .auxiliary_heads import StructuredAuxiliaryHeads
@@ -43,6 +45,20 @@ from .semantic_lookup import get_static_semantic_lookup
 FILM_SUBLAYER_COUNT = 2
 FILM_PARAMETER_COUNT = 2
 FILM_MAX_AMPLITUDE = 0.5
+OPPONENT_POLICY_FILM_MAX_AMPLITUDE = 0.10
+
+
+# 还原压缩条件编号，填充项不覆盖编号为零的真实条件
+def expand_semantic_requirements(indices):
+    """还原压缩条件编号，填充项不覆盖编号为零的真实条件"""
+    flat_indices = indices.reshape(-1, indices.shape[-1]).long()
+    # 所有填充写入独立废弃列，重复真实编号也只写入相同的值
+    destinations = flat_indices.masked_fill(flat_indices < 0, 128)
+    expanded = torch.zeros(
+        flat_indices.shape[0], 129, device=indices.device, dtype=torch.float32,
+    )
+    expanded.scatter_(1, destinations, torch.ones_like(flat_indices, dtype=torch.float32))
+    return expanded[:, :128].reshape(*indices.shape[:-1], 128)
 
 
 # 直接求和引用向量，保留重复项、padding 数值及原有权重梯度
@@ -334,7 +350,72 @@ class RNDModule(nn.Module): # 内在奖励模块：随机网络蒸馏 (RND),暂�
         pred_feat = self.predictor(x_norm)
         return ((target_feat - pred_feat) ** 2).mean(dim=-1)
 
-class GalateaNet(nn.Module):
+class CandidateSetScorer(nn.Module):
+    """学习合法候选集合对每项相对评分的有界修正"""
+
+    # 复用 Core V4 的 __init__ 协议逻辑
+    def __init__(self, width):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(width))
+        self.scale = width ** -0.5
+
+    # 复用 Core V4 的 forward 协议逻辑
+    def forward(self, options, mask):
+        count = mask.sum(dim=1, keepdim=True)
+        weights = mask.to(options.dtype) / count.clamp_min(1).to(options.dtype)
+        summary = torch.bmm(weights.unsqueeze(1), options)
+        direction = summary * self.weight.tanh().to(options.dtype)
+        scores = torch.bmm(options, direction.transpose(1, 2)).squeeze(-1)
+        return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
+
+
+class OpponentPolicyFiLM(nn.Module):
+    """用可见局面预测的对手风格弱调制策略意图"""
+
+    # 复用 Core V4 的 __init__ 协议逻辑
+    def __init__(self, width):
+        super().__init__()
+        self.predictor = OpponentStylePredictor(width).requires_grad_(False)
+        # 新增投影使用独立初始化，旧策略迁移后首次出招保持一致
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            rank = min(64, width)
+            self.condition = nn.Linear(width, rank, bias=False, device='cpu')
+            self.output = nn.Linear(rank, 2 * width, bias=False, device='cpu')
+            nn.init.zeros_(self.output.weight)
+        self.register_buffer('strength', torch.zeros((), dtype=torch.float32))
+
+    # 在采集轮之间更新预测器和调制强度，保留图捕获的张量地址
+    @torch.no_grad()
+    def publish(self, predictor, strength):
+        """在采集轮之间更新预测器和调制强度，保留图捕获的张量地址"""
+        strength = float(strength)
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError('对手风格调制强度须在 0 到 1 之间')
+        self.predictor.load_state_dict(predictor.state_dict())
+        self.strength.fill_(strength)
+
+    # 在轮次边界列出关闭调制时应暂停 Adam 更新的投影参数
+    def inactive_projection_parameters(self):
+        """在轮次边界列出关闭调制时应暂停 Adam 更新的投影参数"""
+        if self.strength.item() == 0.0:
+            return self.condition.weight, self.output.weight
+        return ()
+
+    # 复用 Core V4 的 forward 协议逻辑
+    def forward(self, policy_state, visible_state, deck_film_mask):
+        # 监督预测只读未经对手调制的可见局面，策略损失仅学习后续调制投影
+        with torch.no_grad():
+            style = self.predictor(visible_state)
+        raw = self.output(F.silu(self.condition(style)))
+        gamma, beta = torch.tanh(raw).to(policy_state.dtype).chunk(2, dim=-1)
+        # 监督时按完整己方画像编码，关闭己方调制的样本沿用原策略
+        enabled = deck_film_mask.reshape(-1, 1).to(policy_state.dtype)
+        amplitude = enabled * (OPPONENT_POLICY_FILM_MAX_AMPLITUDE * self.strength)
+        return policy_state + amplitude * (policy_state * gamma + beta)
+
+
+class GalateaNet(DeckCardFeatures, nn.Module):
     # 复用 Core V4 的 __init__ 协议逻辑
     def __init__(self, config):
         super().__init__()
@@ -613,6 +694,13 @@ class GalateaNet(nn.Module):
         )
         self.plan_policy_gate = nn.Parameter(torch.zeros(1, self.d_model))
         self.plan_value_gate = nn.Parameter(torch.zeros(1, self.d_model))
+        # 追加模块使已有参数在 Adam 中的顺序稳定，零初始化保留接续时的策略
+        self.candidate_set_scorer = (
+            CandidateSetScorer(self.d_model) if candidate_context_version(config) else None
+        )
+        self.opponent_policy_film = (
+            OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) else None
+        )
 
     # 聚合 Lua 代码语义；按需同时返回保留槽身份的效果向量
     def process_semantics(
@@ -637,17 +725,9 @@ class GalateaNet(nn.Module):
         code_v = self.code_vec_proj(sem_code_vec)
         cat_v = cat_v + code_v
         
-        # 修复：兼容旧版本权重与新版超压缩索引的 GPU 极速还原
+        # 压缩条件与原有 128 维输入共享同一投影及编号
         if sem_req.dtype == torch.int8 or sem_req.shape[-1] == 16:
-            B, N, S, K = sem_req.shape
-            indices_flat = sem_req.view(-1, K).long()
-            valid_mask = (indices_flat >= 0).float()
-            indices_clamped = indices_flat.clamp(min=0)
-            
-            # 使用 scatter_ 零损耗展开回 128 维 One-Hot
-            req_multi_hot = torch.zeros(indices_flat.size(0), 128, device=sem_req.device, dtype=torch.float32)
-            req_multi_hot.scatter_(1, indices_clamped, valid_mask)
-            req_multi_hot = req_multi_hot.view(B, N, S, 128)
+            req_multi_hot = expand_semantic_requirements(sem_req)
         else:
             req_multi_hot = sem_req.to(torch.float32)
             
@@ -773,50 +853,14 @@ class GalateaNet(nn.Module):
         ).ne(0)
         return expanded.flatten(start_dim=-2).to(torch.float32)
 
-    # 汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力
-    def summarize_deck_code_semantics(self, card_ids):
-        """汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力"""
-        safe_card_ids = card_ids.long().clamp(
-            0,
-            self.semantic_code_index_table.shape[0] - 1,
-        )
-        code_indices = self.semantic_code_index_table[safe_card_ids].long()
-        effect_mask = self.semantic_effect_mask_table[safe_card_ids]
-        flat_indices = code_indices.reshape(-1, code_indices.shape[-1])
-        flat_weights = effect_mask.reshape(
-            -1,
-            effect_mask.shape[-1],
-        ).to(self.code_dict.dtype)
-        code_summary = F.embedding_bag(
-            flat_indices,
-            self.code_dict,
-            mode='sum',
-            per_sample_weights=flat_weights,
-        )
-        code_summary = code_summary / flat_weights.sum(
-            dim=-1,
-            keepdim=True,
-        ).clamp(min=1.0)
-        semantic_summary = self.sem_fusion_proj(
-            self.code_vec_proj(code_summary)
-        ).reshape(*card_ids.shape, self.d_model)
-        return semantic_summary.masked_fill(
-            ~effect_mask.any(dim=-1).unsqueeze(-1),
-            0.0,
-        )
-
     # 独立编码稳定卡组画像，供单局策略与未来组卡上层复用
     def encode_deck_profile(self, batch_dict, *, return_per_card=True):
         """独立编码稳定卡组画像，供单局策略与未来组卡上层复用"""
-        card_idx = batch_dict['deck_profile_card_idx'].long()
-        card_features = (
-            self.card_embed(card_idx)
-            + self.race_embed(batch_dict['deck_profile_race'].long())
-            + self.attr_embed(batch_dict['deck_profile_attr'].long())
-            + self.setcode_embed(
-                batch_dict['deck_profile_setcodes'].long()
-            ).sum(dim=-2)
-            + self.summarize_deck_code_semantics(card_idx)
+        card_features = self.deck_card_features(
+            batch_dict['deck_profile_card_idx'].long(),
+            batch_dict['deck_profile_race'].long(),
+            batch_dict['deck_profile_attr'].long(),
+            batch_dict['deck_profile_setcodes'].long(),
         )
         return self.deck_encoder(
             card_features,
@@ -1316,6 +1360,10 @@ class GalateaNet(nn.Module):
 
         # 终极双塔匹配机制 (Dual-Tower Matching)
         # 1. 意图塔 (Intent)：全局底蕴决定了ai想干什么
+        if self.opponent_policy_film is not None:
+            policy_state_repr = self.opponent_policy_film(
+                policy_state_repr, state_repr, batch_dict['deck_film_mask']
+            )
         intent_vec = self.intent_proj(policy_state_repr.unsqueeze(1))
         intent_vec = intent_vec.expand(-1, act_mask.shape[1], -1) 
         
@@ -1344,7 +1392,9 @@ class GalateaNet(nn.Module):
 
         combined_vecs = self.fusion_norm(combined_vecs) # 双塔融合后的 LayerNorm
 
-        logits = self.policy_head(combined_vecs).squeeze(-1) 
+        logits = self.policy_head(combined_vecs).squeeze(-1)
+        if self.candidate_set_scorer is not None:
+            logits = logits + self.candidate_set_scorer(combined_vecs[..., D:], act_mask)
         logits = logits.masked_fill(~act_mask, -65000.0)
 
         if auxiliary_actions is None:
